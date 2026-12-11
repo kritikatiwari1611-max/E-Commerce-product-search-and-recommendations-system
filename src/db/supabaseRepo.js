@@ -4,6 +4,30 @@
  * Mirrors the repository interface in src/db/database.js.
  */
 
+/**
+ * Fetch every page from a PostgREST query when total rows may exceed 1000.
+ * Falls back to a single query if a minimal mock lacks `.range()`.
+ */
+async function fetchAllPages(buildQuery, pageSize = 1000) {
+  const rows = [];
+  let from = 0;
+  while (true) {
+    const query = buildQuery();
+    if (typeof query.range !== "function") {
+      const { data, error } = await query;
+      if (error) throw error;
+      return data || [];
+    }
+    const { data, error } = await query.range(from, from + pageSize - 1);
+    if (error) throw error;
+    const batch = data || [];
+    rows.push(...batch);
+    if (batch.length < pageSize) break;
+    from += pageSize;
+  }
+  return rows;
+}
+
 function createSupabaseRepo(supabase) {
   return {
     raw: supabase,
@@ -15,9 +39,10 @@ function createSupabaseRepo(supabase) {
         return count || 0;
       },
       async all() {
-        const { data, error } = await supabase.from("products").select("data").order("id");
-        if (error) throw error;
-        return (data || []).map((r) => r.data);
+        const data = await fetchAllPages(() =>
+          supabase.from("products").select("data").order("id")
+        );
+        return data.map((r) => (typeof r.data === "string" ? JSON.parse(r.data) : r.data));
       },
       async get(id) {
         const { data, error } = await supabase.from("products").select("data").eq("id", id).maybeSingle();
@@ -49,6 +74,8 @@ function createSupabaseRepo(supabase) {
         return true;
       },
       async saveMany(products) {
+        if (!products.length) return 0;
+        const now = new Date().toISOString();
         const records = products.map((p) => ({
           id: p.id,
           title: p.title,
@@ -60,10 +87,12 @@ function createSupabaseRepo(supabase) {
           rating: p.rating != null ? Number(p.rating) : null,
           rating_count: p.ratingCount != null ? Number(p.ratingCount) : 0,
           data: p,
-          updated_at: new Date().toISOString(),
+          updated_at: now,
         }));
-        const { error } = await supabase.from("products").upsert(records);
-        if (error) throw error;
+        for (let i = 0; i < records.length; i += 500) {
+          const { error } = await supabase.from("products").upsert(records.slice(i, i + 500));
+          if (error) throw error;
+        }
         return products.length;
       },
     },
@@ -103,9 +132,10 @@ function createSupabaseRepo(supabase) {
         return data;
       },
       async all() {
-        const { data, error } = await supabase.from("users").select("*").order("created_at");
-        if (error) throw error;
-        return data || [];
+        return fetchAllPages(() => {
+          const q = supabase.from("users").select("*").order("created_at");
+          return typeof q.order === "function" ? q.order("id") : q;
+        });
       },
       async listReal() {
         const { data, error } = await supabase
@@ -129,6 +159,13 @@ function createSupabaseRepo(supabase) {
     },
 
     wishlist: {
+      async all() {
+        const data = await fetchAllPages(() => {
+          const q = supabase.from("wishlist_items").select("user_id, product_id, added_at").order("user_id");
+          return typeof q.order === "function" ? q.order("product_id") : q;
+        });
+        return data.map((r) => ({ userId: r.user_id, productId: r.product_id, addedAt: r.added_at }));
+      },
       async list(userId) {
         const { data, error } = await supabase
           .from("wishlist_items")
@@ -188,9 +225,11 @@ function createSupabaseRepo(supabase) {
         return count || 0;
       },
       async all() {
-        const { data, error } = await supabase.from("interactions").select("*").order("ts");
-        if (error) throw error;
-        return (data || []).map((r) => ({
+        const data = await fetchAllPages(() => {
+          const q = supabase.from("interactions").select("*").order("ts");
+          return typeof q.order === "function" ? q.order("id") : q;
+        });
+        return data.map((r) => ({
           id: r.id,
           userId: r.user_id,
           productId: r.product_id,
@@ -215,6 +254,18 @@ function createSupabaseRepo(supabase) {
     },
 
     cart: {
+      async all() {
+        const data = await fetchAllPages(() => {
+          const q = supabase.from("cart_items").select("user_id, product_id, quantity, added_at").order("user_id");
+          return typeof q.order === "function" ? q.order("product_id") : q;
+        });
+        return data.map((r) => ({
+          userId: r.user_id,
+          productId: r.product_id,
+          quantity: r.quantity,
+          addedAt: r.added_at,
+        }));
+      },
       async list(userId) {
         const { data, error } = await supabase
           .from("cart_items")
@@ -303,10 +354,24 @@ function createSupabaseRepo(supabase) {
           quantity: it.quantity,
         }));
 
-        const { error: itemsErr } = await supabase.from("order_items").insert(itemRows);
-        if (itemsErr) throw itemsErr;
+        if (itemRows.length > 0) {
+          const { error: itemsErr } = await supabase.from("order_items").insert(itemRows);
+          if (itemsErr) throw itemsErr;
+        }
 
         return order.id;
+      },
+      async all() {
+        return fetchAllPages(() => {
+          const q = supabase.from("orders").select("*").order("created_at", { ascending: false });
+          return typeof q.order === "function" ? q.order("id") : q;
+        });
+      },
+      async allItems() {
+        return fetchAllPages(() => {
+          const q = supabase.from("order_items").select("*").order("order_id");
+          return typeof q.order === "function" ? q.order("product_id") : q;
+        });
       },
       async get(id) {
         const { data, error } = await supabase.from("orders").select("*").eq("id", id).maybeSingle();
@@ -421,6 +486,18 @@ function createSupabaseRepo(supabase) {
     },
 
     searchHistory: {
+      async all() {
+        const data = await fetchAllPages(() =>
+          supabase.from("search_history").select("id, user_id, query, total, ts").order("id", { ascending: true })
+        );
+        return data.map((r) => ({
+          id: r.id,
+          userId: r.user_id,
+          query: r.query,
+          total: r.total,
+          ts: r.ts,
+        }));
+      },
       async add(userId, query, total) {
         const row = {
           user_id: userId,

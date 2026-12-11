@@ -11,8 +11,7 @@
 const fs = require("fs");
 const path = require("path");
 const { getSupabaseClient, isSupabaseConfigured } = require("../src/db/supabaseClient");
-const { ensureSeedFiles } = require("../src/db/database");
-const { dedupeAndNormalize } = require("../src/catalog/categories");
+const { ensureSeedFiles, dedupeAndNormalize } = require("../src/db/database");
 const { hashPassword } = require("../src/auth/auth");
 
 const DATA_DIR = path.join(__dirname, "..", "data");
@@ -81,7 +80,7 @@ async function main() {
   const userRecords = rawUsers.map((u) => ({
     id: u.id,
     name: u.name,
-    email: u.email || `${u.id}@example.com`,
+    email: u.email || `${u.id}@shopsense.dev`,
     password_hash: hashedDemo,
     role: "user",
     cold_start: Boolean(u.coldStart),
@@ -89,21 +88,23 @@ async function main() {
     profession: u.profession || null,
     preferences: u.preferences || {},
     is_seed: true,
+    created_at: u.createdAt || new Date().toISOString(),
   }));
 
   // Ensure Admin User
   const hashedAdmin = hashPassword(ADMIN_PASSWORD);
   userRecords.unshift({
-    id: "u_admin",
+    id: "admin",
     name: "ShopSense Admin",
     email: ADMIN_EMAIL,
     password_hash: hashedAdmin,
     role: "admin",
-    cold_start: false,
+    cold_start: true,
     phone: "+91 99999 00000",
     profession: "Platform Lead",
-    preferences: { interests: ["admin", "analytics"] },
+    preferences: null,
     is_seed: true,
+    created_at: new Date().toISOString(),
   });
 
   await chunkUpsert(supabase, "users", userRecords, 100);
@@ -112,7 +113,7 @@ async function main() {
   console.log("2️⃣ Seeding products...");
   const baseProducts = readJSON(path.join(DATA_DIR, "products.json"));
   const extraProducts = readJSON(path.join(DATA_DIR, "extra-products.json"));
-  const combined = dedupeAndNormalize([...baseProducts, ...extraProducts]);
+  const { products: combined } = dedupeAndNormalize([...baseProducts, ...extraProducts]);
 
   const productRecords = combined.map((p) => ({
     id: p.id,
@@ -133,14 +134,18 @@ async function main() {
   // 3. Prepare Interactions
   console.log("3️⃣ Seeding interactions...");
   const rawInteractions = readJSON(path.join(DATA_DIR, "interactions.json"));
-  const interactionRecords = rawInteractions.map((i) => ({
-    id: i.id || `i_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
-    user_id: i.userId || null,
-    product_id: i.productId,
-    type: i.type || "view",
-    ts: i.ts || new Date().toISOString(),
-    session_id: i.sessionId || null,
-  }));
+  const seededUserIds = new Set(userRecords.map((u) => u.id));
+  const seededProductIds = new Set(productRecords.map((p) => p.id));
+  const interactionRecords = rawInteractions
+    .filter((i) => i.productId && seededProductIds.has(i.productId))
+    .map((i) => ({
+      id: i.id || `i_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      user_id: i.userId && seededUserIds.has(i.userId) ? i.userId : null,
+      product_id: i.productId,
+      type: i.type || "view",
+      ts: i.ts || new Date().toISOString(),
+      session_id: i.sessionId || null,
+    }));
 
   await chunkUpsert(supabase, "interactions", interactionRecords, 200);
 

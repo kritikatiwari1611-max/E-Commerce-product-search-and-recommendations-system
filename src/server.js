@@ -91,10 +91,14 @@ function serveStatic(res, pathname) {
   res.end(data);
 }
 
-function main() {
+async function main() {
   const store = createStore();
+  const hydrated = await store.hydrateFromSupabase().catch((err) => {
+    console.error("Supabase hydration failed, continuing with local DB:", err && err.message ? err.message : err);
+    return { synced: false };
+  });
   console.log("ShopSense starting with Supabase Cloud Database...");
-  console.log(`  database:   ${store.isSupabase ? `Supabase Cloud (${store.supabaseUrl})` : "Local"}`);
+  console.log(`  database:   ${store.isSupabase ? `Supabase Cloud (${store.supabaseUrl})` : "Local"}${hydrated && hydrated.synced ? " [hydrated]" : ""}`);
   console.log(`  catalogue:  ${store.products.length} products`);
   console.log(`  users:      ${store.users.length}, interactions: ${store.interactions.length}`);
   console.log(`  curated:    ${store.curatedLists.length} lists`);
@@ -122,8 +126,14 @@ function main() {
     console.log(`  Try: /search?q=running+shoes+for+flat+feet`);
     console.log(`       /api/recommendations?userId=u_1\n`);
   });
+  return server;
 }
 
-if (require.main === module) main();
+if (require.main === module) {
+  main().catch((err) => {
+    console.error("Fatal startup error:", err);
+    process.exit(1);
+  });
+}
 
 module.exports = { main, handleGo };

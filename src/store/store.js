@@ -71,101 +71,308 @@ function buildCuratedLists(products, popularity) {
 }
 
 /** Wire repository mutations to automatically sync to Supabase Cloud */
-function attachSupabaseSync(repo) {
-  if (!isSupabaseConfigured()) return repo;
-
-  let sbRepo = null;
-  try {
-    sbRepo = createSupabaseRepo(getSupabaseClient());
-  } catch {
-    return repo;
+function attachSupabaseSync(repo, sbRepoOverride = null) {
+  let sbRepo = sbRepoOverride || null;
+  if (!sbRepo) {
+    if (!isSupabaseConfigured()) return repo;
+    try {
+      sbRepo = createSupabaseRepo(getSupabaseClient());
+    } catch (err) {
+      console.error("[supabase sync] client init failed:", err && err.message ? err.message : err);
+      return repo;
+    }
   }
 
-  const origCartAdd = repo.cart.add.bind(repo.cart);
-  repo.cart.add = (userId, productId, qty) => {
-    const res = origCartAdd(userId, productId, qty);
-    sbRepo.cart.add(userId, productId, qty).catch(() => {});
-    return res;
+  const syncRemote = (label, fn) => {
+    Promise.resolve()
+      .then(fn)
+      .catch((err) => {
+        console.error(`[supabase sync] ${label} failed:`, err && err.message ? err.message : err);
+      });
   };
 
-  const origCartRemove = repo.cart.remove.bind(repo.cart);
-  repo.cart.remove = (userId, productId) => {
-    const res = origCartRemove(userId, productId);
-    sbRepo.cart.remove(userId, productId).catch(() => {});
-    return res;
+  const wrap = (section, method, label, remoteFn) => {
+    const target = repo[section];
+    const orig = target[method].bind(target);
+    target[method] = (...args) => {
+      const res = orig(...args);
+      syncRemote(label, () => remoteFn(...args));
+      return res;
+    };
   };
 
-  const origCartClear = repo.cart.clear.bind(repo.cart);
-  repo.cart.clear = (userId) => {
-    const res = origCartClear(userId);
-    sbRepo.cart.clear(userId).catch(() => {});
-    return res;
+  const wrapIfTruthy = (section, method, label, remoteFn) => {
+    const target = repo[section];
+    const orig = target[method].bind(target);
+    target[method] = (...args) => {
+      const res = orig(...args);
+      if (res) syncRemote(label, () => remoteFn(...args));
+      return res;
+    };
   };
 
-  const origCartSetQty = repo.cart.setQuantity.bind(repo.cart);
-  repo.cart.setQuantity = (userId, productId, qty) => {
-    const res = origCartSetQty(userId, productId, qty);
-    sbRepo.cart.setQuantity(userId, productId, qty).catch(() => {});
-    return res;
-  };
+  wrap("products", "save", "products.save", (p) => sbRepo.products.save(p));
+  wrap("products", "saveMany", "products.saveMany", (items) => sbRepo.products.saveMany(items));
+  wrapIfTruthy("products", "remove", "products.remove", (id) => sbRepo.products.remove(id));
 
-  const origWishlistAdd = repo.wishlist.add.bind(repo.wishlist);
-  repo.wishlist.add = (userId, productId) => {
-    const res = origWishlistAdd(userId, productId);
-    sbRepo.wishlist.add(userId, productId).catch(() => {});
-    return res;
-  };
+  wrap("cart", "add", "cart.add", (userId, productId, qty) => sbRepo.cart.add(userId, productId, qty));
+  wrap("cart", "remove", "cart.remove", (userId, productId) => sbRepo.cart.remove(userId, productId));
+  wrap("cart", "clear", "cart.clear", (userId) => sbRepo.cart.clear(userId));
+  wrap("cart", "setQuantity", "cart.setQuantity", (userId, productId, qty) =>
+    sbRepo.cart.setQuantity(userId, productId, qty)
+  );
 
-  const origWishlistRemove = repo.wishlist.remove.bind(repo.wishlist);
-  repo.wishlist.remove = (userId, productId) => {
-    const res = origWishlistRemove(userId, productId);
-    sbRepo.wishlist.remove(userId, productId).catch(() => {});
-    return res;
-  };
+  wrap("wishlist", "add", "wishlist.add", (userId, productId) => sbRepo.wishlist.add(userId, productId));
+  wrap("wishlist", "remove", "wishlist.remove", (userId, productId) => sbRepo.wishlist.remove(userId, productId));
 
-  const origOrdersCreate = repo.orders.create.bind(repo.orders);
-  repo.orders.create = (order, items) => {
-    const res = origOrdersCreate(order, items);
-    sbRepo.orders.create(order, items).catch(() => {});
-    return res;
-  };
+  wrap("orders", "create", "orders.create", (order, items) => sbRepo.orders.create(order, items));
+  wrapIfTruthy("orders", "updateStatus", "orders.updateStatus", (id, status) =>
+    sbRepo.orders.updateStatus(id, status)
+  );
 
-  const origUsersInsert = repo.users.insert.bind(repo.users);
-  repo.users.insert = (user) => {
-    const res = origUsersInsert(user);
-    sbRepo.users.insert(user).catch(() => {});
-    return res;
-  };
-
-  const origEventsInsert = repo.events.insert.bind(repo.events);
-  repo.events.insert = (ev) => {
-    const res = origEventsInsert(ev);
-    sbRepo.events.insert(ev).catch(() => {});
-    return res;
-  };
+  wrap("users", "insert", "users.insert", (user) => sbRepo.users.insert(user));
+  wrap("events", "insert", "events.insert", (ev) => sbRepo.events.insert(ev));
+  wrap("searchLogs", "insert", "searchLogs.insert", (log) => sbRepo.searchLogs.insert(log));
+  wrap("searchHistory", "add", "searchHistory.add", (userId, query, total) =>
+    sbRepo.searchHistory.add(userId, query, total)
+  );
 
   const origInteractionsInsert = repo.interactions.insert.bind(repo.interactions);
   repo.interactions.insert = (ev) => {
-    const res = origInteractionsInsert(ev);
-    sbRepo.interactions.insert(ev).catch(() => {});
-    return res;
-  };
-
-  const origSearchLogsInsert = repo.searchLogs.insert.bind(repo.searchLogs);
-  repo.searchLogs.insert = (log) => {
-    const res = origSearchLogsInsert(log);
-    sbRepo.searchLogs.insert(log).catch(() => {});
-    return res;
-  };
-
-  const origSearchHistoryAdd = repo.searchHistory.add.bind(repo.searchHistory);
-  repo.searchHistory.add = (userId, query, total) => {
-    const res = origSearchHistoryAdd(userId, query, total);
-    sbRepo.searchHistory.add(userId, query, total).catch(() => {});
+    const record = ev && ev.id ? ev : { ...ev, id: `i_${Date.now()}_${Math.random().toString(36).slice(2, 8)}` };
+    const res = origInteractionsInsert(record);
+    syncRemote("interactions.insert", () => sbRepo.interactions.insert(record));
     return res;
   };
 
   return repo;
+}
+
+/** Upsert hydrated Supabase rows into the local SQLite database. */
+function upsertHydratedData(db, data) {
+  const now = new Date().toISOString();
+  const {
+    products = [],
+    users = [],
+    orders = [],
+    orderItems = [],
+    cartItems = [],
+    wishlistItems = [],
+    interactions = [],
+    searchHistory = [],
+  } = data;
+
+  const upsertProduct = db.prepare(
+    `INSERT INTO products
+      (id, title, brand, category, price, mrp, currency, rating, rating_count, data, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       title = excluded.title,
+       brand = excluded.brand,
+       category = excluded.category,
+       price = excluded.price,
+       mrp = excluded.mrp,
+       currency = excluded.currency,
+       rating = excluded.rating,
+       rating_count = excluded.rating_count,
+       data = excluded.data,
+       updated_at = excluded.updated_at`
+  );
+
+  const deleteEmailConflict = db.prepare("DELETE FROM users WHERE lower(email) = lower(?) AND id != ?");
+  const upsertUser = db.prepare(
+    `INSERT INTO users
+      (id, name, email, password_hash, role, cold_start, phone, profession, preferences, created_at, is_seed)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       name = excluded.name,
+       email = excluded.email,
+       password_hash = excluded.password_hash,
+       role = excluded.role,
+       cold_start = excluded.cold_start,
+       phone = excluded.phone,
+       profession = excluded.profession,
+       preferences = excluded.preferences,
+       created_at = excluded.created_at,
+       is_seed = excluded.is_seed`
+  );
+
+  const upsertOrder = db.prepare(
+    `INSERT INTO orders (id, user_id, status, total, currency, item_count, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       user_id = excluded.user_id,
+       status = excluded.status,
+       total = excluded.total,
+       currency = excluded.currency,
+       item_count = excluded.item_count,
+       created_at = excluded.created_at`
+  );
+
+  const upsertOrderItem = db.prepare(
+    `INSERT INTO order_items (order_id, product_id, title, price, quantity)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(order_id, product_id) DO UPDATE SET
+       title = excluded.title,
+       price = excluded.price,
+       quantity = excluded.quantity`
+  );
+
+  const upsertCartItem = db.prepare(
+    `INSERT INTO cart_items (user_id, product_id, quantity, added_at)
+     VALUES (?, ?, ?, ?)
+     ON CONFLICT(user_id, product_id) DO UPDATE SET
+       quantity = excluded.quantity,
+       added_at = excluded.added_at`
+  );
+
+  const upsertWishlistItem = db.prepare(
+    `INSERT INTO wishlist_items (user_id, product_id, added_at)
+     VALUES (?, ?, ?)
+     ON CONFLICT(user_id, product_id) DO UPDATE SET
+       added_at = excluded.added_at`
+  );
+
+  const upsertInteraction = db.prepare(
+    `INSERT INTO interactions (id, user_id, product_id, type, ts, session_id)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       user_id = excluded.user_id,
+       product_id = excluded.product_id,
+       type = excluded.type,
+       ts = excluded.ts,
+       session_id = excluded.session_id`
+  );
+
+  const upsertSearchHistoryWithId = db.prepare(
+    `INSERT INTO search_history (id, user_id, query, total, ts)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(id) DO UPDATE SET
+       user_id = excluded.user_id,
+       query = excluded.query,
+       total = excluded.total,
+       ts = excluded.ts`
+  );
+  const findSearchHistory = db.prepare(
+    "SELECT 1 AS x FROM search_history WHERE user_id = ? AND query = ? AND coalesce(ts, '') = ?"
+  );
+  const insertSearchHistory = db.prepare(
+    "INSERT INTO search_history (user_id, query, total, ts) VALUES (?, ?, ?, ?)"
+  );
+
+  db.exec("BEGIN IMMEDIATE");
+  try {
+    for (const p of products) {
+      if (!p || !p.id) continue;
+      upsertProduct.run(
+        p.id,
+        String(p.title || ""),
+        p.brand || null,
+        p.category || null,
+        p.price == null ? null : Number(p.price),
+        p.mrp == null ? null : Number(p.mrp),
+        p.currency || null,
+        p.rating == null ? null : Number(p.rating),
+        p.ratingCount == null ? null : Number(p.ratingCount),
+        JSON.stringify(p),
+        p.createdAt || now,
+        p.updatedAt || now
+      );
+    }
+
+    for (const u of users) {
+      if (!u || !u.id) continue;
+      if (u.email) deleteEmailConflict.run(u.email, u.id);
+      const prefs =
+        u.preferences == null
+          ? null
+          : typeof u.preferences === "string"
+            ? u.preferences
+            : JSON.stringify(u.preferences);
+      upsertUser.run(
+        u.id,
+        String(u.name || ""),
+        u.email || null,
+        u.password_hash ?? u.passwordHash ?? null,
+        u.role || "user",
+        (u.cold_start ?? u.coldStart) ? 1 : 0,
+        u.phone || null,
+        u.profession || null,
+        prefs,
+        u.created_at ?? u.createdAt ?? now,
+        (u.is_seed ?? u.isSeed) ? 1 : 0
+      );
+    }
+
+    for (const o of orders) {
+      if (!o || !o.id) continue;
+      upsertOrder.run(
+        o.id,
+        o.user_id ?? o.userId,
+        o.status || "pending",
+        Number(o.total ?? 0),
+        o.currency || "INR",
+        Number(o.item_count ?? o.itemCount ?? 0),
+        o.created_at ?? o.createdAt ?? now
+      );
+    }
+
+    for (const it of orderItems) {
+      const orderId = it && (it.order_id ?? it.orderId);
+      const productId = it && (it.product_id ?? it.productId);
+      if (!orderId || !productId) continue;
+      upsertOrderItem.run(
+        orderId,
+        productId,
+        it.title || null,
+        it.price == null ? null : Number(it.price),
+        Number(it.quantity ?? 1)
+      );
+    }
+
+    for (const c of cartItems) {
+      const userId = c && (c.user_id ?? c.userId);
+      const productId = c && (c.product_id ?? c.productId);
+      if (!userId || !productId) continue;
+      upsertCartItem.run(userId, productId, Number(c.quantity ?? 1), c.added_at ?? c.addedAt ?? now);
+    }
+
+    for (const w of wishlistItems) {
+      const userId = w && (w.user_id ?? w.userId);
+      const productId = w && (w.product_id ?? w.productId);
+      if (!userId || !productId) continue;
+      upsertWishlistItem.run(userId, productId, w.added_at ?? w.addedAt ?? now);
+    }
+
+    for (const ev of interactions) {
+      if (!ev || !ev.id) continue;
+      upsertInteraction.run(
+        ev.id,
+        ev.user_id ?? ev.userId ?? null,
+        ev.product_id ?? ev.productId ?? null,
+        ev.type || null,
+        ev.ts || null,
+        ev.session_id ?? ev.sessionId ?? null
+      );
+    }
+
+    for (const sh of searchHistory) {
+      const userId = sh && (sh.user_id ?? sh.userId);
+      if (!userId || sh.query == null) continue;
+      const total = sh.total == null ? null : Number(sh.total);
+      const ts = sh.ts || null;
+      if (sh.id != null && Number.isFinite(Number(sh.id))) {
+        upsertSearchHistoryWithId.run(Number(sh.id), userId, String(sh.query), total, ts);
+      } else if (!findSearchHistory.get(userId, String(sh.query), ts || "")) {
+        insertSearchHistory.run(userId, String(sh.query), total, ts);
+      }
+    }
+
+    db.exec("COMMIT");
+  } catch (err) {
+    db.exec("ROLLBACK");
+    throw err;
+  }
 }
 
 function createStore(options = {}) {
@@ -175,7 +382,7 @@ function createStore(options = {}) {
 
   // Hook Supabase cloud sync
   if (options.syncSupabase !== false) {
-    repo = attachSupabaseSync(repo);
+    repo = attachSupabaseSync(repo, options.supabaseRepo || null);
   }
 
   let products = loadProducts(db);
@@ -195,6 +402,13 @@ function createStore(options = {}) {
   const eventLog = [];
   const livePopularity = new Map();
   let eventCounter = 0;
+
+  const rebuildIndexes = () => {
+    store.search = new SearchService(store.products);
+    store.recs = new RecommendationService(store.products, store.interactions, store.users, store.search);
+    store.curatedLists = buildCuratedLists(store.products, store.recs.popularity);
+    store.curatedById = new Map(store.curatedLists.map((l) => [l.id, l]));
+  };
 
   const store = {
     db,
@@ -236,10 +450,78 @@ function createStore(options = {}) {
       store.products = repo.products.all();
       if (!store.products.every((p) => Array.isArray(p.offers))) attachOffers(store.products);
       annotateAiScores(store.products);
-      store.search = new SearchService(store.products);
-      store.recs = new RecommendationService(store.products, store.interactions, store.users, store.search);
-      store.curatedLists = buildCuratedLists(store.products, store.recs.popularity);
-      store.curatedById = new Map(store.curatedLists.map((l) => [l.id, l]));
+      rebuildIndexes();
+    },
+
+    async hydrateFromSupabase(hydrateOptions = {}) {
+      if (options.syncSupabase === false) return { synced: false };
+
+      const overrideRepo = hydrateOptions.supabaseRepo || options.supabaseRepo || null;
+      const overrideClient = hydrateOptions.supabase || options.supabase || null;
+      if (!overrideRepo && !overrideClient && !isSupabaseConfigured()) {
+        return { synced: false };
+      }
+
+      const sbRepo = overrideRepo || createSupabaseRepo(overrideClient || getSupabaseClient());
+      const readAll = (section, method) =>
+        sbRepo[section] && typeof sbRepo[section][method] === "function"
+          ? sbRepo[section][method]()
+          : Promise.resolve([]);
+
+      const [
+        remoteProducts,
+        remoteUsers,
+        remoteOrders,
+        remoteOrderItems,
+        remoteCartItems,
+        remoteWishlistItems,
+        remoteInteractions,
+        remoteSearchHistory,
+      ] = await Promise.all([
+        readAll("products", "all"),
+        readAll("users", "all"),
+        readAll("orders", "all"),
+        readAll("orders", "allItems"),
+        readAll("cart", "all"),
+        readAll("wishlist", "all"),
+        readAll("interactions", "all"),
+        readAll("searchHistory", "all"),
+      ]);
+
+      upsertHydratedData(db, {
+        products: remoteProducts,
+        users: remoteUsers,
+        orders: remoteOrders,
+        orderItems: remoteOrderItems,
+        cartItems: remoteCartItems,
+        wishlistItems: remoteWishlistItems,
+        interactions: remoteInteractions,
+        searchHistory: remoteSearchHistory,
+      });
+
+      store.products = loadProducts(db);
+      if (!store.products.every((p) => Array.isArray(p.offers))) {
+        attachOffers(store.products);
+        repo.products.saveMany(store.products);
+      }
+      annotateAiScores(store.products);
+      store.users = loadUsers(db);
+      store.interactions = loadInteractions(db);
+      rebuildIndexes();
+
+      return {
+        synced: true,
+        counts: {
+          products: remoteProducts.length,
+          users: remoteUsers.length,
+          orders: remoteOrders.length,
+          orderItems: remoteOrderItems.length,
+          cartItems: remoteCartItems.length,
+          wishlistItems: remoteWishlistItems.length,
+          interactions: remoteInteractions.length,
+          searchHistory: remoteSearchHistory.length,
+        },
+      };
     },
 
     addUser(user) {
